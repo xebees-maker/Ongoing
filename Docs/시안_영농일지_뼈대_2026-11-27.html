@@ -59,6 +59,9 @@
   .note.bad { border-left:3px solid var(--bad); }
   .note.ok { border-left:3px solid var(--ok); }
   .why { font-size:12px; color:var(--muted); margin-top:4px; }
+  .vrow { padding:6px 0; border-top:1px solid var(--chip); }
+  .vrow .l { font-size:13px; font-weight:600; display:block; margin-bottom:4px; }
+  .chip.off { background:var(--chip); color:var(--muted); border-color:transparent; }
   details.src { font-size:12px; margin-top:4px; }
   details.src summary { color:var(--acc); cursor:pointer; }
   details.src .srow { padding:4px 0 4px 8px; border-left:2px solid var(--chip); margin-top:4px; }
@@ -113,8 +116,23 @@ var HEAT_VENT = 0.1;     // 1톤당 환기 부하 kW
 var INSUL = { panel:{ name:'판넬 10cm', u:0.37, leak:1 }, urethane:{ name:'판넬 + 우레탄 코팅', u:0.22, leak:1 },
               passive:{ name:'패시브(고단열·기밀·열회수)', u:0.12, leak:0, hrv:0.75 } };   // 패시브 값은 패시브 하우스 기준을 옮긴 추정
 var MAT = { rice:'볏짚', wheat:'밀짚', mix:'볏짚·밀짚 혼용', cotton:'폐면 포함' };
-var STATE = { 1:'1차 배지(후발효 전)', 2:'2차 배지(후발효 끝)', 3:'3차 배지(접종 끝)' };
-var CIRC_STAGES = ['후발효', '균사 생장', '복토 뒤', '발이', '생육'];
+var STATE = { 1:'1차 배지', 2:'2차 배지', 3:'3차 배지' };        // 1차 = 후발효 전, 2차 = 후발효 끝, 3차 = 접종 끝(설명은 문서에만)
+var VENT_STAGES = ['후발효', '균사 생장', '복토 뒤', '발이', '생육'];
+/* 환기 수단: fan = 켬/끔, open = 열림/닫힘. 통합 제어인 수단만 "자동"(그 단계 목표를 지키게 통합 제어가 조합) */
+var MODES = { manual:'수동 제어', self:'자체 제어', int:'통합 제어' };   // 누가 움직이나: 사람 / 기기 자체(타이머, 온도조절기) / 우리 시스템
+/* 측정기 종류(화면 이름). 연결 전에는 "자리 + 종류"로 부르고, 별칭을 정하면 별칭으로. ID는 보이지 않음 */
+var METER = { air:{ name:'공기 측정기', items:'CO2, 온습도' }, media:{ name:'배지 측정기', items:'배지 온도 2곳, 온습도' }, nh3:{ name:'암모니아 측정기', items:'암모니아' } };
+var MEANS = { exh:{ name:'배기', kind:'fan' }, sup:{ name:'송풍', kind:'fan' }, circ:{ name:'순환', kind:'fan' },
+              vent:{ name:'환기구', kind:'open' }, door:{ name:'문', kind:'open' }, hrv:{ name:'열회수 환기', kind:'fan' } };
+var STATE_TXT = { on:'켬', off:'끔', open:'열림', closed:'닫힘', auto:'자동' };
+/* 단계별 기본값. 'auto|off' = 통합 제어면 자동, 아니면 끔. 배기를 돌리면 환기구도 엶(비·눈이면 닫음, 기후 정보) */
+var VENT_DEF = {
+  '후발효':   { exh:'off',      sup:'off',      circ:'on', vent:'closed', door:'closed', hrv:'off' },        // 사용자 11-29: 송풍(외기 유입) 끄고 순환은 켬
+  '균사 생장': { exh:'auto|off', sup:'auto|off', circ:'on', vent:'closed', door:'closed', hrv:'auto|on' },
+  '복토 뒤':  { exh:'auto|off', sup:'auto|off', circ:'on', vent:'open',   door:'closed', hrv:'auto|on' },     // 환기구는 복토일에 엶(E8)
+  '발이':     { exh:'auto|on',  sup:'auto|on',  circ:'on', vent:'open',   door:'closed', hrv:'auto|on' },
+  '생육':     { exh:'auto|on',  sup:'auto|on',  circ:'on', vent:'open',   door:'closed', hrv:'auto|on' } };
+var OPEN_END = { front:'앞', back:'뒤', none:'없음', both:'양쪽' };
 
 /* ---------- 기본값의 근거(논문, 공공기관 자료만. 업체 자료, 위키는 넣지 않음) ---------- */
 var SRC = {
@@ -169,8 +187,33 @@ function srcBlock(list) {
 }
 var CROP_ORDER = ['mushroom', 'sinryeong'];
 function cropDefaults() {
-  var circ = {}; CIRC_STAGES.forEach(function (s) { circ[s] = s !== '후발효'; });
-  return { mat:'rice', state:1, circ:circ };
+  var vent = {}; VENT_STAGES.forEach(function (s) { vent[s] = JSON.parse(JSON.stringify(VENT_DEF[s])); });
+  return { mat:'rice', state:1, vent:vent };
+}
+/* 이 재배사에 있는 환기 수단(설비에서 "있음"인 것만). 패시브는 송풍·배기·환기구 대신 열회수 환기 */
+function ventMeans() {
+  var e = S.equip, m = [];
+  if (isPassive()) { if (e.hrv) m.push('hrv'); }
+  else { if (e.exh) m.push('exh'); if (e.sup) m.push('sup'); }
+  if (e.circ) m.push('circ');
+  if (!isPassive() && e.vent) m.push('vent');
+  m.push('door');
+  return m;
+}
+function ctlOf(m) { return S.equip[m + 'Mode'] === 'int'; }
+function ventState(crop, stage, m) {                    // 'auto|off' 같은 값을 그 재배사 설비에 맞게 풂
+  var v = S.byCrop[crop].vent[stage][m];
+  if (v.indexOf('|') >= 0) v = ctlOf(m) ? 'auto' : v.split('|')[1];
+  if (v === 'auto' && !ctlOf(m)) v = MEANS[m].kind === 'fan' ? 'on' : 'open';
+  return v;
+}
+function ventCycle(m) { var a = MEANS[m].kind === 'fan' ? ['on', 'off'] : ['open', 'closed']; if (ctlOf(m)) a.push('auto'); return a; }
+/* 측정기 위치 이름: 건물의 앞·뒤 이름을 씀(설비 이름은 쓰지 않음 — 송풍기가 여러 대일 수 있음) */
+function posName(p) { return p === 'mid' ? '가운데' : (p === 'front' ? S.bld.frontName : S.bld.backName) + '쪽'; }
+function meterName(m) {                                  // 별칭이 있으면 별칭, 없으면 자리 + 종류
+  if (m.alias) return m.alias;
+  var nm = S.names.length ? S.names : namesFor(S.nameStyle, S.houses);
+  return (nm[m.house] || '') + ' ' + (m.kind === 'media' ? METER.media.name + '(' + m.m1 + '단·' + m.m2 + '단)' : posName(m.pos) + ' ' + METER[m.kind].name);
 }
 
 var S;            // 상태
@@ -179,12 +222,16 @@ function fresh() {
   return { installed:false, step:1, mode:'new',
     farmName:'', loc:null,
     houses:3, nameStyle:'num', names:[],
-    bld:{ floor:50, height:4.5, insul:'panel', doors:2, facing:'모름' },
+    bld:{ floor:50, height:4.5, insul:'panel', frontName:'앞', backName:'뒤', doorsF:1, doorsB:1, openEnd:'front', facing:'모름' },
     bed:{ rows:2, tiers:4, gap:0.6, width:1.35, length:18 },
-    shared:{ storage:false, fridge:true, warehouse:true, dryer:false }, dryerN:1, dryerKg:100, dform:'whole',
-    fridges:[ { crop:'mushroom', setC:2 } ],
+    shared:{ cold:true, warehouse:true, dryer:false }, dryerN:1, dryerKg:100, dform:'whole',
+    colds:[ { crop:'mushroom', setC:2 } ],                       // 저온 저장고(대마다 작물과 설정 온도)
     equip:{ boiler:'move', boilerN:1, ac:true, acCool:23, acHeat:20, humid:true,
-            supply:true, supplyN:1, roofVent:'passive', circ:true, circN:2, steam:true, hrv:true, hrvBypass:true },
+            sup:true, supN:1, supMode:'int', exh:true, exhN:1, exhMode:'int', vent:true, ventMode:'manual', circ:true, circN:2, circMode:'int',
+            doorMode:'manual', openMode:'manual', steam:true, hrv:true, hrvMode:'int', hrvBypass:true },
+    /* 측정기 계획(어느 재배사의 어디에 둘지). 실물은 연결할 때 이 자리 중에서 골라 묶고, 별칭(alias)은 그때 정함 */
+    meters:[ { kind:'air', house:0, pos:'front', alias:'' },
+             { kind:'media', house:0, m1:1, m2:4, rh:2, alias:'' } ],
     crops:['mushroom'], byCrop:{ mushroom:cropDefaults(), sinryeong:cropDefaults() },
     remove:{},               // 마법사에서 동 수를 줄일 때: 줄이는 재배사와 처리
     cycles:[], done:{}, saved:null };
@@ -221,7 +268,8 @@ function envLoad(dT) {                                                          
   var floorM2 = S.bld.floor * 3.3058, len = S.bed.length + 2, wid = floorM2 / len;
   var arch = Math.PI * wid / 2 * len, walls = 2 * len * S.bld.height * 0.6 + 2 * wid * S.bld.height;
   var cond = ins.u * (arch + walls) * dT / 1000;
-  var gapM2 = S.bld.doors * 0.062, q = 0.6 * gapM2 * Math.sqrt(2 * 3 / 1.2);    // m3/s, 압력 차 3Pa
+  var ends = { front:1, back:1, both:2, none:0 }[S.bld.openEnd];                 // 전면 개방부 테두리 틈 약 0.2㎡(추측, CO2 감쇠로 맞춤)
+  var gapM2 = (S.bld.doorsF + S.bld.doorsB) * 0.062 + ends * 0.2, q = 0.6 * gapM2 * Math.sqrt(2 * 3 / 1.2);    // m3/s, 압력 차 3Pa
   var leak = q * 1.2 * 1.005 * dT * ins.leak;                                    // kW(패시브는 거의 0)
   return cond + leak;
 }
@@ -266,11 +314,14 @@ function todayTasks() {
     { g:0, k:'water', name:'관수 600 L(농약)', s:'복토 후 3일 중 3일째 · 배합 계산', input:true, fm:'H1 관수량 부족, E5 복토 건조, H2 관수 뒤 환기' },
     { g:0, k:'top_dry', name:'4단 · 문 쪽 복토 마름 확인', s:'덥고 마르기 쉬운 곳', input:false, fm:'D11 4단과 문 쪽 건조' },
     { g:0, k:'scratch', name:'균긁기', s:'복토 후 또는 후토 후', input:false, opt:true, fm:'E9 균덩이' },
-    !isPassive() && e.roofVent !== 'none' ? { g:0, k:'vent_note', name:'천장 환기구 연 정도 기록', s:'바꿀 때만', input:true, fm:'K10 환기구 상태 모름' } : null,
-    { g:1, k:'curve', name:'후발효 온도 확인', s:'배지 61°C · 정상 범위' + (e.circ ? ' · 순환팬 꺼짐' : ''), input:false, dev:true, fm:'B1-B3, B2 68°C, B12 후발효 순환팬' },
+    !isPassive() && e.vent && e.ventMode === 'manual' ? { g:0, k:'vent_note', name:'환기구 연 정도 기록', s:'바꿀 때만', input:true, fm:'K10 환기구 상태 모름' } : null,
+    !isPassive() && e.vent && e.ventMode !== 'self' ? (e.ventMode === 'int' ? { g:0, k:'rain_vent', name:'비 예보 · 환기구 자동 닫힘', s:'기후 정보: 오후 3시부터 비 · 배기 팬은 그대로', input:false, dev:true, fm:'K16 비·눈 유입' }
+                                        : { g:0, k:'rain_vent', name:'비 예보 → 환기구 닫기', s:'기후 정보: 오후 3시부터 비 · 그치면 다시 열기', input:false, must:true, fm:'K16 비·눈 유입' }) : null,
+    { g:1, k:'curve', name:'후발효 온도 확인', s:'배지 61°C · 정상 범위 · 송풍 꺼짐' + (e.circ ? ' · 순환 켬' : ''), input:false, dev:true, fm:'B1-B3, B2 68°C, B12 후발효 송풍(외기 유입)' },
+    S.bld.openEnd !== 'none' ? { g:1, k:'open_close', name:(S.bld.openEnd === 'both' ? '양쪽' : S.bld.openEnd === 'front' ? S.bld.frontName : S.bld.backName) + ' 전면 닫힘 확인', s:'입상 때 열었던 전면 · 틈 없이', input:false, must:true, fm:'A8 전면 개방부 밀폐 불량' } : null,
     { g:1, k:'inoc_date', name:'접종 업체 연락 · 접종일 받기', s:'접종 7일 전', input:true, fm:'C5' },
     e.humid ? null : { g:1, k:'floor', name:'바닥 물 뿌리기(오후)', s:'하루 2번', input:false, fm:'D3 배지 건조' },
-    sr ? { g:2, k:'sr_temp', name:'배지 온도 변온', s:'배지 24.6°C · 23-26°C를 오감 · 배지 센서', input:false, dev:true, fm:'K15 배지 온도 기준, S5 저온' } : null,
+    sr ? { g:2, k:'sr_temp', name:'배지 온도 변온', s:'배지 24.6°C · 23-26°C를 오감 · 배지 온도 측정기', input:false, dev:true, fm:'K15 배지 온도 기준, S5 저온' } : null,
     sr ? { g:2, k:'sr_water', name:'배지 상태 확인 → 필요하면 관수', s:'생육 · 하루 1-2회 300 L · 관수하면 건조 환기', input:true, opt:true, fm:'S6 관수량 부족, S1 건조 부족' } : null,
     c2 && !sr && /수확/.test(c2.stage) ? { g:2, k:'no_water', name:'관수 금지 기간', s:'발이부터 이 주기 수확 끝까지 · 갓 변형', input:false, dev:true, tagTxt:'제약', fm:'F5 발이 뒤 관수' } : null,
     sr ? { g:2, k:'sr_dry', name:'건조 끝 확인', s:'건조 환기 중 · 6시간 중 4시간 지남 · 캠 사진', input:true, fm:'S1 건조 부족, S2 과건조' } : null,
@@ -282,7 +333,7 @@ function todayTasks() {
     sr ? { g:2, k:'sr_prep', name:'손질: 뿌리 다듬기 → 세척 → 물기 빼기(10분)', s:'수확 뒤 바로 · 물기 빼기는 건너뛰면 안 됨', input:false, must:true, fm:'S10 손질 지연, S11 물기 빼기 생략' } : null,
     sr && S.shared.dryer ? { g:2, k:'sr_dryer', name:'건조기 넣기(건조용 분량)', s:'통째 약 45시간 · 반 약 25시간 · 슬라이스 약 13시간', input:true, fm:'S9 건조 지연, S11' } : null,
     sr && S.shared.dryer ? { g:2, k:'sr_finish', name:'건조 마무리(그저께 넣은 분)', s:'포장이면 60°C 2시간 · 임시 보관이면 그대로', input:true, fm:'S9 건조 불량' } : null,
-    S.shared.fridge ? { g:2, k:'precool', name:'수확 뒤 예냉(' + (sr ? '5-10°C' : '1-2°C') + ')', s:'냉장고 · ' + (sr ? '신령버섯용' : '양송이용'), input:false, fm:'J1 예냉 미흡, J4 냉장 온도' } : null,
+    S.shared.cold ? { g:2, k:'precool', name:'수확 뒤 예냉(' + (sr ? '5-10°C' : '1-2°C') + ')', s:'저온 저장고 · ' + (sr ? '신령버섯용' : '양송이용'), input:false, fm:'J1 예냉 미흡, J4 저장 온도' } : null,
     isPassive() && e.hrv ? { g:'farm', k:'hrv_clean', name:'열교환기 청소, 점검(2동)', s:'작기 사이', input:false, fm:'P9 열교환기 막힘' } : null,
     { g:'farm', k:'vat', name:'부가세 환급 신청(3분기)', s:'농협 · 10일까지', input:false, fm:'' }
   ].filter(Boolean);
@@ -295,8 +346,12 @@ function depth() { return stack.length; }
 
 /* ---------- 그리기 ---------- */
 var phone = document.getElementById('phone');
+var lastKey = '';
+function screenKey() { return stack.map(function (f) { return f.id + ':' + f.arg; }).join('/') + '#' + S.step; }
 function render() {
   document.getElementById('devDepth').textContent = '깊이 ' + depth();
+  var key = screenKey(), keep = key === lastKey, pos = [];     // 같은 화면을 다시 그릴 때는 스크롤 위치를 그대로
+  if (keep) phone.querySelectorAll('.scr,.mbox').forEach(function (el) { pos.push(el.scrollTop); });
   var html = scrMain();
   for (var i = 0; i < stack.length; i++) {
     var f = stack[i], fn = SCREENS[f.id];
@@ -306,6 +361,8 @@ function render() {
       : '<div class="scr">' + out.html + '</div>';
   }
   phone.innerHTML = html;
+  if (keep) phone.querySelectorAll('.scr,.mbox').forEach(function (el, i) { if (pos[i]) el.scrollTop = pos[i]; });
+  lastKey = key;
 }
 function bar(title, d, opts) {
   opts = opts || {};
@@ -331,7 +388,7 @@ function scrMain() {
   }
   return '<div class="scr"><div class="bar"><h1>FlexFarm</h1><span class="dbadge">깊이 0</span>' +
     '<button class="b" data-go="settings">⚙</button></div><div class="body">' + card +
-    '<section><h2>센서</h2><div class="ph">(기존 화면 그대로)</div></section>' +
+    '<section><h2>측정기</h2><div class="ph">(기존 화면 그대로)</div></section>' +
     '<section><h2>카메라</h2><div class="ph">(기존 화면 그대로)</div></section>' +
     '<section><h2>시스템 상태</h2><div class="ph">(기존 요약, 맨 아래로)</div></section></div></div>';
 }
@@ -352,7 +409,7 @@ SCREENS.setup = function (arg, d) {
   if (st === 1) {
     h = '<section><h2>농장</h2><label class="f">농장 이름</label><input class="w" placeholder="우리 농장" value="' + S.farmName + '">' +
       '<label class="f">위치</label>' + (S.loc ? '<div>' + S.loc + '</div>' : '<button class="btn sec" data-act="loc">휴대폰 위치로 가져오기</button>') +
-      '<div class="why">이 위치의 기후(기온, 습도, 기압, 바람)를 작기 기록에 붙이고, 냉방이나 난방이 모자랄 날을 예보로 미리 봅니다.</div></section>' +
+      '<div class="why">플렉스팜이 이 위치의 기상청 정보(실황, 예보)를 가져옵니다. 비나 눈이 오면 환기구를 닫고, 바깥 기온과 습도로 하온과 건조 환기를 권하고, 냉방이나 난방이 모자랄 날을 미리 봅니다.</div></section>' +
       '<div class="muted" style="padding:0 4px">다음에 재배사와 설비를 넣고, 이 농장에서 키우는 작물을 고릅니다. 작물은 여러 개일 수 있습니다.</div>';
   } else if (st === 2) {
     var nm = namesFor(S.nameStyle, S.houses), b = S.bld, bd = S.bed;
@@ -370,7 +427,14 @@ SCREENS.setup = function (arg, d) {
       '<div><label class="f">높이</label><input class="n" type="number" step="0.5" value="' + b.height + '"> m</div></div>' +
       '<label class="f">단열</label><div class="chips">' + Object.keys(INSUL).map(function (k) { return chipB('insul', k, INSUL[k].name); }).join('') + '</div>' +
       (isPassive() ? '<div class="note">패시브: 겨울 난방과 후발효 연료가 크게 줄고, 문틈 유입은 거의 없다고 봅니다. 환기는 열회수 환기기로만 합니다(3단계 설비).</div>' : '') +
-      '<label class="f">문(양 끝, 90×220)</label><div class="stepper"><button data-act="dm">−</button><b>' + b.doors + '개</b><button data-act="dp">+</button></div>' +
+      '<h3>양 끝</h3><div class="grid2">' +
+      '<div><label class="f">한쪽 이름</label><input class="n" value="' + b.frontName + '"></div>' +
+      '<div><label class="f">다른 쪽 이름</label><input class="n" value="' + b.backName + '"></div></div>' +
+      '<div class="why">"앞"은 주로 드나드는 쪽입니다. 도로 쪽, 창고 쪽처럼 바꿔 불러도 됩니다. 측정기 위치와 할 일에 이 이름을 씁니다.</div>' +
+      '<label class="f">' + b.frontName + ' 출입문</label><div class="stepper"><button data-act="dfm">−</button><b>' + b.doorsF + '개</b><button data-act="dfp">+</button></div>' +
+      '<label class="f">' + b.backName + ' 출입문</label><div class="stepper"><button data-act="dbm">−</button><b>' + b.doorsB + '개</b><button data-act="dbp">+</button></div>' +
+      '<label class="f">전면 개방(입상, 폐상 때 끝 벽 전체를 엶)</label><div class="chips">' +
+      ['front','back','none','both'].map(function (v) { return chipB('openEnd', v, v === 'front' ? b.frontName : v === 'back' ? b.backName : OPEN_END[v]); }).join('') + '</div>' +
       '<label class="f">긴 쪽이 향한 방향(모르면 그대로)</label><div class="chips">' +
       ['모름','동서','남북','북동-남서','북서-남동'].map(function (v) { return chipB('facing', v, v); }).join('') + '</div>' +
       '<div class="why">지붕은 아치로 계산합니다. 단열, 문틈, 방향은 열 손실과 바람이 문틈으로 지나가는 정도를 계산하는 데 씁니다.</div></section>' +
@@ -382,12 +446,12 @@ SCREENS.setup = function (arg, d) {
       '<div class="calc">재배 면적 <b>' + Math.round(growArea()) + '㎡(' + pyeong(growArea()) + '평)</b> · 설비 ' + bedTiers() + '단 · 단 간격 ' + bd.gap * 100 + 'cm</div>' +
       '<div class="why">농약 배합, 관수량, 배지량 판단은 재배 면적으로, 열 손실과 틈새는 건물로 계산합니다.</div></section>' +
       '<section><h2>함께 쓰는 시설</h2><div class="chips">' +
-      tog('storage', '저장고') + tog('fridge', '냉장고') + tog('warehouse', '창고') + tog('dryer', '건조기') + '</div>' +
-      (S.shared.fridge ? fridgeBlock() : '') +
+      tog('cold', '저온 저장고') + tog('warehouse', '창고(상온)') + tog('dryer', '건조기') + '</div>' +
+      (S.shared.cold ? coldBlock() : '') +
       (S.shared.dryer ? '<h3>건조기</h3><div class="grid2"><div><label class="f">대수</label><input class="n" type="number" value="' + S.dryerN + '"> 대</div>' +
         '<div><label class="f">1회 용량(건조 전)</label><input class="n" type="number" value="' + S.dryerKg + '"> kg</div></div>' +
         '<div class="why">한 번 돌리면 약 2일 동안 찹니다. 수확량이 용량을 넘으면 알려 드립니다.</div>' : '') +
-      '<div class="why">냉장고가 있으면 보관과 출하 할 일이, 창고가 있으면 농약 재고 위치가, 건조기가 있으면 건조 할 일이 생깁니다.</div></section>';
+      '<div class="why">저온 저장고가 있으면 예냉, 보관, 출하 할 일이, 창고가 있으면 자재와 농약 재고 위치가, 건조기가 있으면 건조 할 일이 생깁니다.</div></section>';
   } else if (st === 3) {
     var e = S.equip;
     h = '<section><h2>재배사 설비</h2><div class="muted">모든 재배사가 같다고 보고 한 번만 고릅니다.</div>' +
@@ -397,23 +461,24 @@ SCREENS.setup = function (arg, d) {
               '<div class="why">명판의 kW를 넣으세요. 모르면 마력으로 넣으면 환산합니다(추정).</div>' : '') +
       '<h3>보일러</h3><div class="chips">' + chipE('boiler', 'none', '없음') + chipE('boiler', 'fixed', '고정식(동마다)') + chipE('boiler', 'move', '이동식') + '</div>' +
       (e.boiler === 'move' ? '<label class="f">이동식 보일러 대수</label><div class="stepper"><button data-act="bm">−</button><b>' + e.boilerN + '대</b><button data-act="bp">+</button></div>' : '') +
-      '<h3>환기와 순환</h3>' +
+      '<h3>환기</h3><div class="muted">있는 것마다 고르고, 누가 켜고 끄거나 여닫는지 고릅니다. 수동 제어 = 사람, 자체 제어 = 기기의 타이머나 온도조절기, 통합 제어 = 우리 시스템이 다른 설비와 묶어서.</div>' +
       (isPassive()
-        ? '<label class="f">열회수 환기기</label><div class="chips">' + togE('hrv', '있음') + togE('hrvBypass', '우회 가능') + '</div>' +
+        ? meanRow('hrv', '열회수 환기기', false) + '<div class="chips" style="margin-top:4px">' + togE('hrvBypass', '우회 가능') + '</div>' +
           '<div class="why">기밀이 높아 틈새 환기가 없습니다. 환기 용량이 균상 1평당 시간당 10-20㎥에 맞는지 확인하세요(P8).' +
           (e.hrv && !e.hrvBypass ? ' 우회가 안 되면 습기를 빼야 할 때(건조 환기, 과습) 습기가 되돌아올 수 있습니다(P10).' : '') + '</div>'
-        : '<label class="f">벽 송풍기(짧은 쪽 벽, 밀어 넣음)</label><div class="chips">' + togE('supply', '있음') + '</div>' +
-          '<label class="f">천장 환기구</label><div class="chips">' + chipE('roofVent', 'none', '없음') + chipE('roofVent', 'passive', '자연 환기') + chipE('roofVent', 'exhaust', '음압 팬') + '</div>') +
-      '<label class="f">순환팬(내부 대류)</label><div class="chips">' + togE('circ', '있음') + '</div>' +
-      '<div class="why">켜고 끄는 것은 작물의 재배법에서 단계별로 정합니다(다음 단계).</div>' +
+        : meanRow('sup', '송풍 팬(양압)', true) + meanRow('exh', '배기 팬(음압)', true) + meanRow('vent', '자연 환기구', false)) +
+      meanRow('circ', '순환 팬(내부 대류)', true) +
+      '<div class="circ"><span class="l">출입문</span>' + modeChips('door') + '</div>' +
+      (S.bld.openEnd !== 'none' ? '<div class="circ"><span class="l">전면 개방</span>' + modeChips('open') + '</div>' : '') +
+      '<div class="why">단계마다 켜고 끄거나 여닫는 것은 작물의 재배법에서 정합니다(다음 단계). 위치(벽, 천장)는 받지 않습니다.</div>' +
       '<h3>그 밖</h3><div class="chips">' + togE('humid', '가습기') + togE('steam', '스팀 소독') + '</div>' +
       '<div style="margin-top:8px" class="muted tap" data-act="nop">› 다른 재배사만 따로 고치기</div></section>' +
-      '<section><h2>센서 위치</h2><div class="muted">연결된 센스마다 높이와 길이 방향을 고릅니다(연결은 나중에도 됨).</div>' +
-      '<div class="row"><div class="t">센스 1<div class="chips" style="margin-top:4px"><span class="chip on">간이</span><span class="chip">배지</span> · <span class="chip on">4단</span><span class="chip">1단</span> · <span class="chip on">문 쪽</span><span class="chip">가운데</span><span class="chip">송풍기 쪽</span></div></div></div>' +
-      '<div class="row"><div class="t">센스 2<div class="chips" style="margin-top:4px"><span class="chip">간이</span><span class="chip on">배지</span> · <span class="chip">4단</span><span class="chip on">1단</span> · <span class="chip">문 쪽</span><span class="chip on">가운데</span><span class="chip">송풍기 쪽</span></div></div></div>' +
-      '<div class="why">온도 목표는 배지 기준입니다. 배지 센서가 있으면 실측으로, 간이 센서뿐이면 실내 온도에 1-2°C를 더해 추정합니다. 두 가지를 함께 달면 이 재배사의 차이를 배웁니다.</div>' +
-      '<div class="why">4단은 덥고 마르고, 1단은 차고 습하고, 문 쪽은 마릅니다. 두 개라면 4단 문 쪽과 1단 가운데를 권합니다. 하나뿐이면 나머지 위치는 추정해서 가장 불리한 곳을 기준으로 알립니다.</div></section>' +
-      (S.shared.fridge ? '<section><h2>냉장고</h2><div class="muted">온도 센서 연결은 나중에 설정에서 합니다.</div></section>' : '');
+      '<section><h2>측정기</h2><div class="muted">어느 재배사의 어디에 둘지 정합니다. 측정기를 연결할 때 이 자리 중에서 고르면 실물과 묶이고, 별칭을 정하면 그 뒤로는 별칭으로 보입니다.</div>' +
+      S.meters.map(meterRow).join('') +
+      '<div class="chips" style="margin-top:8px">' + Object.keys(METER).map(function (k) { return '<span class="chip" data-act="addMeter" data-kind="' + k + '">+ ' + METER[k].name + '</span>'; }).join('') + '</div>' +
+      '<div class="why">온도 목표는 배지 기준입니다. 배지 온도를 재는 측정기가 있으면 실측으로, 없으면 실내 온도에 1-2°C를 더해 추정합니다. 둘 다 있으면 이 재배사의 차이를 배웁니다.</div>' +
+      '<div class="why">위 단은 덥고 마르고, 1단은 차고 습하고, 문 쪽은 마릅니다. 없는 자리의 값은 가까운 자리 값과 위치 편차로 추정합니다.</div></section>' +
+      (S.shared.cold ? '<section><h2>저온 저장고</h2><div class="muted">저장고 온도 측정기는 나중에 설정에서 연결합니다.</div></section>' : '');
   } else if (st === 4) {
     h = '<section><h2>이 농장에서 키우는 작물</h2><div class="chips">' +
       CROP_ORDER.map(function (k) { return '<span class="chip ' + (S.crops.indexOf(k) >= 0 ? 'on' : '') + '" data-crop="' + k + '">' + CROPS[k].name + '</span>'; }).join('') +
@@ -444,36 +509,67 @@ SCREENS.setup = function (arg, d) {
     '<button class="btn" data-act="' + (last ? (edit ? 'saveEdit' : 'finish') : 'next') + '">' + (last ? (edit ? '저장' : '시작하기') : '다음') + '</button></div>';
   return { html: bar((edit ? '농장 설정 · ' : '농장 등록 · ') + titles[st], d) + steps + '<div class="body">' + h + nav + '</div>' };
 };
-/* 냉장고: 냉장고마다 어느 작물용인지(설정 온도는 작물 값) */
-function fridgeBlock() {
-  var out = '<h3>냉장고</h3>' + S.fridges.map(function (f, i) {
-    return '<div class="row"><div class="t">냉장고 ' + (i + 1) + '<div class="chips" style="margin-top:4px">' +
-      CROP_ORDER.map(function (k) { return '<span class="chip ' + (f.crop === k ? 'on' : '') + '" data-fr="' + i + '" data-v="' + k + '">' + CROPS[k].name + '용</span>'; }).join('') +
+/* 누가 움직이나: 수동 / 자체 / 통합 제어 */
+function modeChips(k) {
+  return Object.keys(MODES).map(function (v) { return '<span class="chip ' + (S.equip[k + 'Mode'] === v ? 'on' : '') + '" data-mode="' + k + '" data-v="' + v + '">' + MODES[v] + '</span>'; }).join('');
+}
+/* 환기 수단 한 줄: 있음 / 대수 / 누가 움직이나 */
+function meanRow(k, label, hasN) {
+  var e = S.equip;
+  return '<div class="circ"><span class="l">' + label + '</span>' + togE(k, '있음') +
+    (e[k] && hasN ? '<span class="stepper"><button data-act="mn" data-m="' + k + '">−</button><b>' + e[k + 'N'] + '대</b><button data-act="mp" data-m="' + k + '">+</button></span>' : '') +
+    '</div>' + (e[k] ? '<div class="chips" style="margin:2px 0 6px">' + modeChips(k) + '</div>' : '');
+}
+/* 측정기 한 대(계획): 이름은 자리 + 종류(별칭이 생기면 별칭) → 재배사, 자리 */
+function meterRow(m, i) {
+  var nm = S.names.length ? S.names : namesFor(S.nameStyle, S.houses);
+  var mc = function (k, v, label) { return '<span class="chip ' + (String(m[k]) === String(v) ? 'on' : '') + '" data-mt="' + i + '" data-k="' + k + '" data-v="' + v + '">' + label + '</span>'; };
+  var tiers = []; for (var t = 1; t <= S.bed.tiers; t++) tiers.push(t);
+  var out = '<div class="row"><div class="t"><b>' + meterName(m) + '</b> <span class="muted">' + METER[m.kind].items + '</span>' +
+    '<label class="f">재배사</label><div class="chips">' + nm.map(function (n, h) { return mc('house', h, n); }).join('') + '</div>';
+  if (m.kind === 'media') out +=
+    '<label class="f">배지 온도 1(꽂은 단)</label><div class="chips">' + tiers.map(function (t) { return mc('m1', t, t + '단'); }).join('') + '</div>' +
+    '<label class="f">배지 온도 2(꽂은 단)</label><div class="chips">' + tiers.filter(function (t) { return t !== m.m1; }).map(function (t) { return mc('m2', t, t + '단'); }).join('') + '</div>' +
+    '<label class="f">온습도(매단 높이)</label><div class="chips">' + tiers.map(function (t) { return mc('rh', t, t + '단'); }).join('') + '</div>' +
+    '<div class="why">배지 온도 두 곳은 서로 다른 단에 꽂습니다. 온습도는 보통 2단 높이에 매답니다.</div>';
+  else out += '<label class="f">자리</label><div class="chips">' + ['front','mid','back'].map(function (p) { return mc('pos', p, posName(p)); }).join('') + '</div>';
+  return out + '</div><span class="chev tap" data-act="rmMeter" data-i="' + i + '">빼기</span></div>';
+}
+/* 저온 저장고: 대마다 어느 작물용인지(설정 온도는 작물 값) */
+function coldBlock() {
+  var out = '<h3>저온 저장고</h3>' + S.colds.map(function (f, i) {
+    return '<div class="row"><div class="t">저온 저장고 ' + (i + 1) + '<div class="chips" style="margin-top:4px">' +
+      CROP_ORDER.map(function (k) { return '<span class="chip ' + (f.crop === k ? 'on' : '') + '" data-cold="' + i + '" data-v="' + k + '">' + CROPS[k].name + '용</span>'; }).join('') +
       '</div><div class="s">설정 ' + CROPS[f.crop].store + '</div></div>' +
-      (S.fridges.length > 1 ? '<span class="chev tap" data-act="rmFridge" data-i="' + i + '">빼기</span>' : '') + '</div>';
-  }).join('') + '<div class="muted tap" data-act="addFridge">+ 냉장고 추가</div>';
-  var w = fridgeWarn(); if (w) out += '<div class="note warn">' + w + '</div>';
+      (S.colds.length > 1 ? '<span class="chev tap" data-act="rmCold" data-i="' + i + '">빼기</span>' : '') + '</div>';
+  }).join('') + '<div class="muted tap" data-act="addCold">+ 저온 저장고 추가</div>';
+  var w = coldWarn(); if (w) out += '<div class="note warn">' + w + '</div>';
   return out;
 }
-function fridgeWarn() {
-  if (!S.shared.fridge || S.crops.length < 2) return '';
-  var miss = S.crops.filter(function (k) { return !S.fridges.some(function (f) { return f.crop === k; }); });
-  return miss.length ? miss.map(function (k) { return CROPS[k].name; }).join(', ') + '용 냉장고가 없습니다. 저장 온도가 달라(양송이 1-2°C, 신령버섯 5-10°C) 두 작물을 함께 수확하는 기간에는 설정이 다른 냉장고가 따로 필요합니다(J4).' : '';
+function coldWarn() {
+  if (!S.shared.cold || S.crops.length < 2) return '';
+  var miss = S.crops.filter(function (k) { return !S.colds.some(function (f) { return f.crop === k; }); });
+  return miss.length ? miss.map(function (k) { return CROPS[k].name; }).join(', ') + '용 저온 저장고가 없습니다. 저장 온도가 달라(양송이 1-2°C, 신령버섯 5-10°C) 두 작물을 함께 수확하는 기간에는 설정이 다른 저장고가 따로 필요합니다(J4).' : '';
 }
-/* 작물 하나의 기본(배지, 재배법, 순환팬 단계별) */
+/* 작물 하나의 기본(배지, 재배법, 단계별 환기) */
 function cropBlock(k) {
   var cd = S.byCrop[k], cr = CROPS[k];
   var out = '<section><h2>' + cr.name + ' 기본</h2>' +
     '<label class="f">주로 쓰는 배지 재료</label><div class="chips">' + Object.keys(MAT).map(function (m) { return chipC(k, 'mat', m, MAT[m]); }).join('') + '</div>' +
-    '<label class="f">사 오는 상태</label><div class="chips">' + [1,2,3].map(function (s) { return chipC(k, 'state', s, STATE[s]); }).join('') + '</div>' +
+    '<label class="f">도입 형태</label><div class="chips">' + [1,2,3].map(function (s) { return chipC(k, 'state', s, STATE[s]); }).join('') + '</div>' +
     '<div class="why">작기를 시작할 때 이 값이 미리 골라져 나오고, 그 작기만 다르게 고를 수 있습니다.</div>' +
     '<h3>기본 재배법</h3><div class="muted">문제가 생기지 않게 하는 방법으로 미리 채워 두었습니다. 그대로 써도 됩니다.</div>' +
     cr.rows.map(function (r) { return '<div class="row"><div class="t">' + r[0] + '<div class="s">' + r[1] + '</div>' + srcBlock(r[2]) + '</div></div>'; }).join('') +
     '<div class="why">근거는 논문과 공공기관 자료만 답니다. 근거가 없는 값은 현장 경험 값입니다. 자료와 다른 값도 있습니다(근거에서 자료 값을 볼 수 있습니다).</div>';
-  if (S.equip.circ) out += '<h3>순환팬</h3>' + CIRC_STAGES.map(function (s) {
-      return '<div class="circ"><span class="l">' + s + '</span><span class="chip ' + (cd.circ[s] ? 'on' : '') + '" data-circ="' + k + '" data-s="' + s + '" data-v="1">켬</span>' +
-        '<span class="chip ' + (cd.circ[s] ? '' : 'on') + '" data-circ="' + k + '" data-s="' + s + '" data-v="0">끔</span></div>';
-    }).join('') + '<div class="why">후발효는 끄는 것이 기본입니다. 꺼 둔 단계에는 1단과 4단 비교 확인이 더 자주 나옵니다.</div>';
+  var ms = ventMeans();
+  out += '<h3>단계별 환기</h3><div class="muted">칸을 누르면 바뀝니다. "자동"은 통합 제어인 것만 나오고, 그 단계 목표(CO2, 배지 온도, 습도)를 지키게 다른 설비와 묶어서 움직입니다.</div>' +
+    VENT_STAGES.map(function (s) {
+      return '<div class="vrow"><span class="l">' + s + '</span><div class="chips">' + ms.map(function (m) {
+        var v = ventState(k, s, m);
+        return '<span class="chip on' + (v === 'off' || v === 'closed' ? ' off' : '') + '" data-vt="' + k + '" data-s="' + s + '" data-m="' + m + '">' + MEANS[m].name + ' ' + STATE_TXT[v] + '</span>';
+      }).join('') + '</div></div>';
+    }).join('') +
+    '<div class="why">후발효는 송풍(바깥 공기)을 끄고 순환은 켭니다. 배기를 돌릴 때는 환기구도 함께 열고, 비나 눈이 오면 닫습니다(기후 정보). 손으로 하는 것은 상태가 바뀌는 날 할 일로 나옵니다.</div>';
   if (cr.note) out += '<div class="why">' + cr.note + '</div>';
   return out + '</section>';
 }
@@ -485,18 +581,19 @@ function fitNotes() {
     notes.push('패시브 재배사: 열 부하를 고단열·기밀·열회수 값으로 계산하고, 작기 사이 "열교환기 청소, 점검"을 넣었습니다.');
     if (e.hrvBypass) notes.push('습기를 빼야 할 때' + (S.crops.indexOf('sinryeong') >= 0 ? '(신령버섯 건조 환기 포함)' : '') + '와 바깥이 시원할 때는 열교환기를 우회합니다.');
   } else {
-    if (e.roofVent !== 'none') notes.push('천장 환기구 닫기(입상일), 열기(복토일)를 필수 확인으로 넣었습니다.');
-    if (e.roofVent === 'exhaust') notes.push(e.supply ? '음압 팬을 켤 때는 벽 송풍기도 그 이상으로 켭니다. 재배사가 음압이 되면 문틈으로 걸러지지 않은 바깥 공기가 들어옵니다.'
-                                                     : '벽 송풍기 없이 음압 팬만 있어 문틈으로 바깥 공기가 들어옵니다. 외기 유입 확인을 더 자주 합니다.');
+    if (e.vent && e.ventMode !== 'self') notes.push(e.ventMode === 'int' ? '환기구는 통합 제어로 단계에 맞춰 여닫고, 비나 눈이 오면 닫습니다.' : '환기구 닫기(입상일), 열기(복토일), 비 예보 때 닫기를 필수 확인으로 넣었습니다.');
+    if (e.exh) notes.push(e.sup ? '배기 팬을 켤 때는 송풍 팬도 그 이상으로 켭니다. 배기만 돌리면 문틈으로 걸러지지 않은 바깥 공기가 들어옵니다.'
+                                : '송풍 팬 없이 배기 팬만 있어 문틈으로 바깥 공기가 들어옵니다. 외기 유입 확인을 더 자주 합니다.');
   }
-  if (!e.circ) notes.push('순환팬이 없어 단별 온도·습도 차가 커질 수 있습니다. 1단과 4단 배지 비교 확인을 더 자주 넣었습니다.');
+  if (!e.circ) notes.push('순환 팬이 없어 단별 온도·습도 차가 커질 수 있습니다. 1단과 맨 위 단 배지 비교 확인을 더 자주 넣었습니다.');
+  if (S.bld.openEnd !== 'none') notes.push('입상일과 폐상일에 전면 열기, 그 뒤 "전면 닫힘 확인"(필수)이 들어갑니다.');
   if (e.ac) notes.push('공조기 냉방은 공기를 말립니다. 균사 생장과 복토 뒤에는 냉방 시간과 4단 배지 마름을 함께 봅니다.');
   if (e.boiler === 'move') notes.push('이동식 보일러 ' + e.boilerN + '대: 후발효가 ' + (e.boilerN + 1) + '동 이상 겹치면 입상일 정할 때 알려 드립니다.');
-  if (e.steam) notes.push('폐상 전 스팀 소독(70°C 12시간)을 넣고, 콘 온도 기록으로 확인합니다.');
-  if (S.shared.fridge) notes.push('냉장고가 있어 "수확 뒤 예냉" 할 일이 들어갑니다(양송이 1-2°C, 신령버섯 5-10°C).');
-  if (fridgeWarn()) notes.push(fridgeWarn());
+  if (e.steam) notes.push('폐상 전 스팀 소독(70°C 12시간)을 넣고, 온도 기록으로 확인합니다.');
+  if (S.shared.cold) notes.push('저온 저장고가 있어 "수확 뒤 예냉" 할 일이 들어갑니다(양송이 1-2°C, 신령버섯 5-10°C).');
+  if (coldWarn()) notes.push(coldWarn());
   if (S.crops.indexOf('sinryeong') >= 0) notes.push(S.shared.dryer ? '건조기가 있어 신령버섯 수확일에 "건조기 돌리기"가 들어가고, 수확 기록을 생물과 건조용으로 나눕니다.' : '신령버섯 건조품을 내려면 건조기가 필요합니다(시설 단계의 함께 쓰는 시설).');
-  notes.push('온도 목표는 배지 기준입니다. 배지 센서가 없으면 실내 온도로 추정하고, 공조로 바꾼 공기 온도를 배지가 늦게 따라오는 것을 감안해 미리 조정합니다.');
+  notes.push('온도 목표는 배지 기준입니다. 배지 온도 측정기가 없으면 실내 온도로 추정하고, 공조로 바꾼 공기 온도를 배지가 늦게 따라오는 것을 감안해 미리 조정합니다.');
   S.crops.forEach(function (k) {
     var m = S.byCrop[k].mat;
     if (m !== 'rice') notes.push(CROPS[k].name + ' ' + MAT[m] + ' 배지의 관리 값은 볏짚 기준에서 시작하고, 고친 값과 작기 기록으로 맞춰 갑니다.');
@@ -522,8 +619,19 @@ function impactBlock() {
   var e = S.equip, o = S.saved.equip, list = [];
   if (o.humid && !e.humid) list.push('가습기를 빼면 진행 중인 작기에 오늘부터 "바닥 물 뿌리기(하루 2번)"가 생깁니다.');
   if (!o.humid && e.humid) list.push('가습기를 넣으면 진행 중인 작기의 남은 "바닥 물 뿌리기"가 빠집니다.');
-  if (o.circ && !e.circ) list.push('순환팬을 빼면 1단과 4단 비교 확인이 더 자주 나옵니다.');
-  if (o.roofVent !== e.roofVent) list.push('천장 환기구가 바뀌어 환기구 닫기·열기 확인과 환기 계산이 바뀝니다.');
+  if (o.circ && !e.circ) list.push('순환 팬을 빼면 1단과 맨 위 단 비교 확인이 더 자주 나옵니다.');
+  var mname = function (m) { return m === 'open' ? '전면 개방' : m === 'door' ? '출입문' : MEANS[m].name; };
+  ['sup','exh','vent','hrv'].forEach(function (m) {
+    if (!!o[m] !== !!e[m]) list.push(mname(m) + (e[m] ? '을(를) 넣으면' : '을(를) 빼면') + ' 단계별 환기 표와 환기 계산이 바뀝니다. 진행 중인 작기는 다음 단계부터 따릅니다.');
+  });
+  ['sup','exh','vent','circ','door','open','hrv'].forEach(function (m) {
+    if (o[m + 'Mode'] !== e[m + 'Mode']) list.push(mname(m) + ': ' + MODES[e[m + 'Mode']] + '로 바뀌면 ' +
+      (e[m + 'Mode'] === 'int' ? '그 할 일은 빠지고 "자동"을 고를 수 있습니다.' : e[m + 'Mode'] === 'self' ? '할 일은 나오지 않고, 동작은 CO2와 온도 변화로 추정합니다.' : '"자동"이던 단계는 기본값(켬/끔, 열림/닫힘)으로 바뀌고 할 일로 나옵니다.'));
+  });
+  var ob = S.saved.bld, nb = S.bld;
+  if (ob.doorsF !== nb.doorsF || ob.doorsB !== nb.doorsB || ob.openEnd !== nb.openEnd) list.push('문과 전면 개방이 바뀌어 틈새 계산과 입상·폐상 할 일이 바뀝니다.');
+  if (ob.frontName !== nb.frontName || ob.backName !== nb.backName) list.push('끝 이름이 바뀌면 측정기 위치와 할 일 이름이 새 이름으로 나옵니다.');
+  if (JSON.stringify(S.saved.meters) !== JSON.stringify(S.meters)) list.push('측정기 자리가 바뀌면 그날부터 새 자리로 기록합니다. 지난 기록은 그때 자리로 남습니다.');
   if (S.saved.bld.insul !== S.bld.insul) list.push('단열이 바뀌어 열 부하 계산이 바뀝니다. 진행 중인 작기의 냉방·난방 경고를 다시 계산합니다.');
   S.saved.crops.forEach(function (k) {
     if (S.crops.indexOf(k) >= 0) return;
@@ -534,7 +642,7 @@ function impactBlock() {
     var a = S.saved.byCrop[k], b = S.byCrop[k];
     if (!a || S.saved.crops.indexOf(k) < 0) return;
     if (a.mat !== b.mat || a.state !== b.state) list.push(CROPS[k].name + ' 주로 쓰는 배지는 새로 시작하는 작기부터 기본값이 바뀝니다. 이미 시작한 작기의 배지는 그대로입니다.');
-    if (JSON.stringify(a.circ) !== JSON.stringify(b.circ)) list.push(CROPS[k].name + ' 순환팬 단계별 설정이 바뀌면 진행 중인 작기는 다음 단계부터 바뀝니다.');
+    if (JSON.stringify(a.vent) !== JSON.stringify(b.vent)) list.push(CROPS[k].name + ' 단계별 환기가 바뀌면 진행 중인 작기는 다음 단계부터 바뀝니다.');
   });
   var rm = Object.keys(S.remove).map(function (i) { return S.saved.names[i]; });
   if (rm.length) list.push('"사용 안 함"으로 바뀌는 재배사: ' + rm.join(', ') + '. 진행 중이던 작기는 고른 사유로 중단됩니다.');
@@ -661,7 +769,7 @@ SCREENS.cycle = function (i, d) {
         tag + '<span class="chev">›</span></div>';
     }).join('') + '<div class="why">' + (sr ? '생육 중에는 하루 1-2회 관수 → 건조 환기(기본 6시간) → 습도 회복을 되풀이합니다.'
                                           : '4주기는 3주기가 끝날 때 그 작기의 수량과 병해 기록을 보고 고릅니다. 고르면 병해 확인과 경보가 더 엄격해집니다(G20).') + '</div></section>' +
-    '<section><h2>환경</h2><div class="ph">온도, 습도, CO2, 배지 온도(센서 위치별) + 바깥 기후 그래프' + (sr ? ' + 관수·건조 구간 표시' : '') + '(기능은 나중에)</div></section>' +
+    '<section><h2>환경</h2><div class="ph">온도, 습도, CO2, 배지 온도(측정기 자리별) + 바깥 기후 그래프' + (sr ? ' + 관수·건조 구간 표시' : '') + '(기능은 나중에)</div></section>' +
     '<section><h2>기록</h2><div class="ph">한 일, 수확, 구매, 기름(기능은 나중에)</div></section>' +
     '<section><h2>손익</h2><div class="ph">매출 − 비용(기능은 나중에)</div></section>' +
     '<button class="btn sec" data-go="compare" data-arg="' + i + '">비교</button></div>' };
@@ -687,8 +795,8 @@ SCREENS.farm = function (a, d) {
   if (!S.installed) return { html: bar('농장 항목', d) + '<div class="body"><section><div class="muted">아직 등록하지 않았습니다.</div>' +
     '<div style="margin-top:8px"><button class="btn" data-act="startSetup">농장 등록</button></div></section></div>' };
   var items = [['농장', (S.farmName || '우리 농장') + ' · 위치'],
-               ['시설','재배사 ' + S.houses + '동 · 재배 면적 ' + pyeong(growArea()) + '평 · ' + INSUL[S.bld.insul].name + ' · ' + ['저장고','냉장고','창고'].filter(function (n, k) { return S.shared[['storage','fridge','warehouse'][k]]; }).join(', ')],
-               ['설비','공조기, 보일러, ' + (isPassive() ? '열회수 환기기' : '송풍기, 천장 환기구') + ', 순환팬, 가습기 …'],
+               ['시설','재배사 ' + S.houses + '동 · 재배 면적 ' + pyeong(growArea()) + '평 · ' + INSUL[S.bld.insul].name + ' · ' + ['저온 저장고','창고','건조기'].filter(function (n, k) { return S.shared[['cold','warehouse','dryer'][k]]; }).join(', ')],
+               ['설비','공조기, 보일러, ' + (isPassive() ? '열회수 환기기' : '송풍·배기 팬, 환기구') + ', 순환 팬, 가습기, 측정기 ' + S.meters.length + '대 …'],
                ['키우는 작물', S.crops.map(function (k) { return CROPS[k].name + '(주로 ' + MAT[S.byCrop[k].mat] + ')'; }).join(' · ') + ' · 재배법 고친 것 0개'],
                ['단가','인건비, 자재, 기름']];
   return { html: bar('농장 항목', d) + '<div class="body"><section>' + items.map(function (it) {
@@ -701,14 +809,14 @@ SCREENS.farmItem = function (name, d) {
 };
 
 /* ---------- 입력 처리 ---------- */
-function snapshot() { return JSON.parse(JSON.stringify({ houses:S.houses, names:S.names, equip:S.equip, crops:S.crops, byCrop:S.byCrop, bld:S.bld, bed:S.bed, fridges:S.fridges })); }
+function snapshot() { return JSON.parse(JSON.stringify({ houses:S.houses, names:S.names, equip:S.equip, crops:S.crops, byCrop:S.byCrop, bld:S.bld, bed:S.bed, colds:S.colds, meters:S.meters })); }
 function setupCyclesInit() {
   S.setupCycles = [];
   for (var i = 0; i < 10; i++) S.setupCycles.push({ st: i === 0 ? '진행 중' : i === 1 ? '입상 예정' : '비어 있음', crop:S.crops[0], mat:S.byCrop[S.crops[0]].mat, ton:10, filled:7 });
 }
 function cycleRef(i) { return i === 'o' ? S.order : S.setupCycles[+i]; }
 phone.addEventListener('click', function (e) {
-  var el = e.target.closest('[data-act],[data-go],[data-set],[data-setb],[data-sete],[data-cmat],[data-crop],[data-circ],[data-tog],[data-toge],[data-cm],[data-sc],[data-fr],[data-rm],[data-close]');
+  var el = e.target.closest('[data-act],[data-go],[data-set],[data-setb],[data-sete],[data-cmat],[data-crop],[data-vt],[data-tog],[data-toge],[data-cm],[data-sc],[data-cold],[data-mt],[data-mode],[data-rm],[data-close]');
   if (!el) return;
   if (el.dataset.close && e.target !== el) return;     // 창 안쪽 클릭은 무시
   if (el.dataset.close) { back(); return; }             // 창 밖 누르면 닫힘
@@ -726,7 +834,16 @@ phone.addEventListener('click', function (e) {
     else S.crops = CROP_ORDER.filter(function (x) { return x === k || S.crops.indexOf(x) >= 0; });
     render(); return;
   }
-  if (el.dataset.circ) { S.byCrop[el.dataset.circ].circ[el.dataset.s] = el.dataset.v === '1'; render(); return; }
+  if (el.dataset.vt) {                                  // 단계별 환기: 누를 때마다 다음 상태로
+    var vk = el.dataset.vt, vs = el.dataset.s, vm = el.dataset.m, cyc = ventCycle(vm), now = ventState(vk, vs, vm);
+    S.byCrop[vk].vent[vs][vm] = cyc[(cyc.indexOf(now) + 1) % cyc.length]; render(); return;
+  }
+  if (el.dataset.mt) {                                  // 측정기 자리
+    var mt = S.meters[+el.dataset.mt]; mt[el.dataset.k] = el.dataset.k === 'pos' ? el.dataset.v : +el.dataset.v;
+    if (mt.m1 === mt.m2) mt.m2 = mt.m1 === 1 ? 2 : 1;   // 배지 온도 두 곳은 서로 다른 단
+    render(); return;
+  }
+  if (el.dataset.mode) { S.equip[el.dataset.mode + 'Mode'] = el.dataset.v; render(); return; }
   if (el.dataset.tog) { S.shared[el.dataset.tog] = !S.shared[el.dataset.tog]; render(); return; }
   if (el.dataset.toge) { S.equip[el.dataset.toge] = !S.equip[el.dataset.toge]; render(); return; }
   if (el.dataset.cm) {
@@ -734,7 +851,7 @@ phone.addEventListener('click', function (e) {
     if (el.dataset.k === 'crop') cr.mat = S.byCrop[el.dataset.v].mat;   // 작물을 바꾸면 그 작물의 기본 배지로
     render(); return;
   }
-  if (el.dataset.fr) { S.fridges[+el.dataset.fr].crop = el.dataset.v; render(); return; }
+  if (el.dataset.cold) { S.colds[+el.dataset.cold].crop = el.dataset.v; render(); return; }
   if (el.dataset.sc) { S.setupCycles[+el.dataset.sc].st = el.dataset.v; render(); return; }
   if (el.dataset.rm) {
     var need = S.saved.houses - S.houses, i = el.dataset.rm;
@@ -748,16 +865,22 @@ phone.addEventListener('click', function (e) {
   else if (a === 'prev') { S.step--; render(); }
   else if (a === 'hm') { S.houses = Math.max(1, S.houses - 1); trimRemove(); render(); }
   else if (a === 'hp') { S.houses = Math.min(10, S.houses + 1); trimRemove(); render(); }
-  else if (a === 'dm') { S.bld.doors = Math.max(1, S.bld.doors - 1); render(); }
-  else if (a === 'dp') { S.bld.doors = Math.min(6, S.bld.doors + 1); render(); }
+  else if (a === 'dfm') { S.bld.doorsF = Math.max(0, S.bld.doorsF - 1); render(); }
+  else if (a === 'dfp') { S.bld.doorsF = Math.min(4, S.bld.doorsF + 1); render(); }
+  else if (a === 'dbm') { S.bld.doorsB = Math.max(0, S.bld.doorsB - 1); render(); }
+  else if (a === 'dbp') { S.bld.doorsB = Math.min(4, S.bld.doorsB + 1); render(); }
+  else if (a === 'mn') { S.equip[el.dataset.m + 'N'] = Math.max(1, S.equip[el.dataset.m + 'N'] - 1); render(); }
+  else if (a === 'mp') { S.equip[el.dataset.m + 'N'] = Math.min(10, S.equip[el.dataset.m + 'N'] + 1); render(); }
   else if (a === 'bm') { S.equip.boilerN = Math.max(1, S.equip.boilerN - 1); render(); }
   else if (a === 'bp') { S.equip.boilerN = Math.min(10, S.equip.boilerN + 1); render(); }
   else if (a === 'tonm') { c = cycleRef(el.dataset.i); c.ton = Math.max(1, c.ton - 1); render(); }
   else if (a === 'tonp') { c = cycleRef(el.dataset.i); c.ton = Math.min(30, c.ton + 1); render(); }
   else if (a === 'film') { c = cycleRef(el.dataset.i); c.filled = Math.max(1, c.filled - 1); render(); }
   else if (a === 'filp') { c = cycleRef(el.dataset.i); c.filled = Math.min(bedTiers(), c.filled + 1); render(); }
-  else if (a === 'addFridge') { S.fridges.push({ crop: S.crops[S.crops.length - 1] }); render(); }
-  else if (a === 'rmFridge') { S.fridges.splice(+el.dataset.i, 1); render(); }
+  else if (a === 'addCold') { S.colds.push({ crop: S.crops[S.crops.length - 1] }); render(); }
+  else if (a === 'addMeter') { var mk = el.dataset.kind; S.meters.push(mk === 'media' ? { kind:mk, house:0, m1:1, m2:Math.min(4, S.bed.tiers), rh:2, alias:'' } : { kind:mk, house:0, pos:'mid', alias:'' }); render(); }
+  else if (a === 'rmMeter') { S.meters.splice(+el.dataset.i, 1); render(); }
+  else if (a === 'rmCold') { S.colds.splice(+el.dataset.i, 1); render(); }
   else if (a === 'loc') { S.loc = '위도 36.48 · 경도 127.09 · 해발 45 m(예시)'; render(); }
   else if (a === 'check') { S.done[el.dataset.k] = !S.done[el.dataset.k]; render(); }
   else if (a === 'complete') { S.done[el.dataset.k] = true; S.order = null; back(); }
@@ -775,7 +898,7 @@ phone.addEventListener('click', function (e) {
   }
   else if (a === 'finish') {
     var keep = S; demoInstalled();
-    ['houses','nameStyle','equip','shared','loc','bld','bed','crops','byCrop','farmName','fridges'].forEach(function (k) { S[k] = keep[k]; });
+    ['houses','nameStyle','equip','shared','loc','bld','bed','crops','byCrop','farmName','colds','meters'].forEach(function (k) { S[k] = keep[k]; });
     S.names = namesFor(keep.nameStyle, keep.houses);
     S.cycles = S.cycles.slice(0, Math.min(3, keep.houses));
     S.cycles.forEach(function (c) { if (S.crops.indexOf(c.crop) < 0) c.crop = S.crops[0]; });   // 데모 작기는 고른 작물 안에서(3동은 신령버섯을 골랐으면 신령버섯)
