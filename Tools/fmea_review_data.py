@@ -45,9 +45,11 @@ def v2(src, dst):
         if line.startswith('|---'): continue
         c = [x.strip() for x in line.strip().strip('|').split('|')]
         if mode == 'fm':
-            fms.append({'id': c[0], 'symptom': c[1], 'when': c[2], 'check': c[3], 's': int(c[4]), 'group': c[5] if len(c) > 5 else '작물'})
+            fms.append({'id': c[0], 'symptom': c[1], 'when': c[2], 'check': c[3], 's': int(c[4]), 'group': c[5] if len(c) > 5 else '작물',
+                        'where': c[6] if len(c) > 6 else '재배사'})   # 묻는 곳(12-01): 재배사 / 농장 / 설비 위치. hash에는 넣지 않음
         elif mode == 'cause':
-            causes.append({'id': c[0], 'text': c[1], 'meas': c[2], 'rec': c[3], 'cond': c[4], 'src': c[5]})
+            causes.append({'id': c[0], 'text': c[1], 'meas': c[2], 'rec': c[3], 'cond': c[4], 'src': c[5],
+                           'hyp': c[6] if len(c) > 6 else ''})   # 가정문(12-01): 판정 규칙이 없을 때 앱에 보임. hash에는 넣지 않음
         elif mode == 'link':
             links.append({'fm': c[0].split()[0], 'cause': c[1].split()[0], 'strength': c[2], 'basis': c[3]})
         elif mode == 'ea':
@@ -81,7 +83,14 @@ def v2(src, dst):
         c['hash'] = h(c['text'], c['meas'], c['rec'], c['cond'], c['src'], *[(e['kind'], e['text']) for e in eas if e['cause'] == c['id']])
     for q in qs:
         q['hash'] = h(q['text'])
-    out = {'fms': fms, 'causes': causes, 'links': links, 'eas': eas, 'questions': qs, 'answered': ans, 'drafts': drafts}
+    # 17.2.1 Claude가 정한 판정 기준(12-01): "N. [원인, 원인] 문장" → 검토 페이지 "판정 기준"(키 T-<번호>)
+    thr, k = [], full.find('#### 17.2.1')
+    if k >= 0:
+        for line in full[k:full.find('\n## ', k)].split('\n'):
+            m = re.match(r'^(\d+)\. \[([^\]]+)\] (.+)$', line)
+            if m:
+                thr.append({'id': 'T' + m.group(1), 'causes': m.group(2), 'text': m.group(3), 'hash': h(m.group(2), m.group(3))})
+    out = {'fms': fms, 'causes': causes, 'links': links, 'eas': eas, 'questions': qs, 'answered': ans, 'drafts': drafts, 'thresholds': thr}
     with open(dst, 'w', encoding='utf-8') as f:
         json.dump(out, f, ensure_ascii=False, indent=0)
     print(len(fms), 'fms', len(causes), 'causes', len(links), 'links', len(eas), 'eas', len(qs), 'questions ->', dst)

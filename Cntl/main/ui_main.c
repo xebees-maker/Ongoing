@@ -107,6 +107,7 @@ static bool               s_camera_selectable_prev = false;  /* 2026-09-22 — r
 static lv_obj_t          *s_web_url_label       = NULL;  /* 2026-08-21 — 요약 맨 윗줄, 웹 대시보드 접속 URL(사용자 지시) */
 static lv_obj_t          *s_web_row             = NULL;  /* 2026-09-09 — "Web " 접두문구+URL 둘로 분리(접두문구는 밑줄 없음) 위 행 래퍼 */
 static lv_obj_t          *s_web_prefix_label    = NULL;
+static lv_obj_t          *s_web_net_label       = NULL;  /* 2026-12-01(사용자 결정) — 같은 줄의 "인터넷" 링크(로컬 링크는 s_web_url_label) */
 static lv_obj_t          *s_mem_status_label    = NULL;  /* 2026-08-21 — 요약 둘째줄, 여유 메모리 상시 표시(사용자 지시) */
 static lv_obj_t          *s_flash_usage_label = NULL;   /* 2026-10-15 — SD 줄 아래, 내부 플래시 영역별 사용량(개발·시험용) */
 static lv_obj_t          *s_storage_status_label = NULL;  /* 2026-09-10 — 메모리 줄 바로 아래, SD Storage(Picture/Measure/Total) 상시 표시(사용자 설계) */
@@ -1836,21 +1837,25 @@ static void cb_logo_warning_tap(lv_event_t *e)
  * Summary 웹 주소 글자와 QR 팝업이 같이 씀. LVGL 태스크 전용 버퍼.
  * 예전 바깥 주소(notify.cfg click=, 포트 포워딩 — 10-03)는 원격 웹앱으로 바뀌어 여기엔 안 씀(알림 링크에는 그대로) */
 typedef enum { WEB_QR_REMOTE, WEB_QR_LOCAL_STA, WEB_QR_LOCAL_AP } web_qr_kind_t;
-static const char *web_qr_url(web_qr_kind_t *kind, size_t *base_len)
+/* 2026-12-01(사용자 결정 — System 판넬 웹 주소 한 줄에 "로컬 <IP> · 인터넷" 두 링크, 누른 쪽의 QR 하나) — 두 주소를 따로.
+ * 로컬 = 공유기에서 받은 IP(또는 콘 AP 주소), 인터넷 = 서버(EMQX)에 붙어 있을 때만 원격 웹앱(Pages + 접속 정보). LVGL 태스크 전용 버퍼.
+ * (11-23엔 QR 하나가 상태에 따라 바뀌었음 — 서버에 붙으면 로컬 주소를 얻을 길이 없었음) */
+static const char *web_local_url(web_qr_kind_t *kind)
 {
-    static char s_qr[400];
-    size_t bl = 0;
-    if (cloud_link_is_connected() && cloud_link_web_qr_url(s_qr, sizeof(s_qr), &bl)) {
-        if (kind) *kind = WEB_QR_REMOTE;
-        if (base_len) *base_len = bl;
-        return s_qr;
-    }
+    static char s_loc[48];
     if (kind) *kind = device_config_get_wifi_ap_mode() ? WEB_QR_LOCAL_AP : WEB_QR_LOCAL_STA;
     const char *ip = wifi_sta_get_own_ip_str();
-    if (ip[0] == '\0') s_qr[0] = '\0';
-    else snprintf(s_qr, sizeof(s_qr), "http://%s:80", ip);
-    if (base_len) *base_len = strlen(s_qr);
-    return s_qr;
+    if (ip[0] == '\0') s_loc[0] = '\0';
+    else snprintf(s_loc, sizeof(s_loc), "http://%s:80", ip);
+    return s_loc;
+}
+static const char *web_remote_url(void)   /* 서버에 안 붙어 있으면 "" */
+{
+    static char s_rem[400];
+    size_t bl = 0;
+    if (cloud_link_is_connected() && cloud_link_web_qr_url(s_rem, sizeof(s_rem), &bl)) return s_rem;
+    s_rem[0] = '\0';
+    return s_rem;
 }
 
 /* 2026-08-30(사용자 지시: "상단 로고(플렉스팜)을 눌렀을 때 URL QR 팝업 띄워줘", "아이콘 말고,
@@ -1859,14 +1864,13 @@ static const char *web_qr_url(web_qr_kind_t *kind, size_t *base_len)
  * 필요 없이 카메라로 스캔해서 바로 접속 */
 static void cb_logo_title_tap(lv_event_t *e)
 {
-    (void)e;
     lv_obj_t *box = create_modal();
     create_modal_title(box, STR_TITLE_WEB_QR, MODAL_KIND_NORMAL);
 
     /* 2026-11-23(사용자 결정) — 콘이 서버(EMQX)에 붙어 있으면 원격 웹앱(접속 정보를 주소에 숨김 — 사용자는 PIN만),
      * 아니면 현장 주소(공유기 IP 또는 콘 AP). 왜 그 QR인지·밖에서 되는지를 문장으로 알림. 현장 주소만 글자로도 보임 */
-    web_qr_kind_t kind;
-    const char *url = web_qr_url(&kind, NULL);
+    web_qr_kind_t kind = WEB_QR_REMOTE;
+    const char *url = lv_event_get_user_data(e) ? web_remote_url() : web_local_url(&kind);   /* 2026-12-01 — 누른 링크의 주소 */
     if (url[0] == '\0') {
         lv_obj_t *lbl = lv_label_create(box);
         lv_label_set_text(lbl, ui_str(STR_MSG_WEB_QR_NO_IP));
@@ -6739,15 +6743,22 @@ static void refresh_dashboard(lv_timer_t *t)
     /* 2026-08-21 — 웹 대시보드 URL(사용자 지시). IP는 WiFi 재연결 등으로 바뀔 수 있어서
      * 매 틱 다시 읽음(가벼운 문자열 비교라 비용 무시 가능) — 없으면(빈 문자열) 숨김 */
     /* 2026-11-23 — QR과 같은 판단(원격이면 웹앱 주소까지만 — 뒤의 접속 정보는 안 보임) */
-    size_t web_base_len = 0;
-    const char *web_url_full = web_qr_url(NULL, &web_base_len);
-    char web_url[128];
-    snprintf(web_url, sizeof(web_url), "%.*s", (int)web_base_len, web_url_full);
-    if (web_url[0] != '\0') {
-        if (strcmp(lv_label_get_text(s_web_url_label), web_url) != 0) lv_label_set_text(s_web_url_label, web_url);
-        lv_obj_remove_flag(s_web_row, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(s_web_row, LV_OBJ_FLAG_HIDDEN);
+    /* 2026-12-01(사용자 결정) — 한 줄에 "로컬 <IP> · 인터넷" 두 링크. 서버에 안 붙어 있으면 인터넷은 회색 "연결 안 됨"(누를 수 없음) */
+    {
+        const char *ip = wifi_sta_get_own_ip_str();
+        bool net = cloud_link_is_connected();
+        char loc[48];
+        if (ip[0]) snprintf(loc, sizeof(loc), "%s", ui_str(STR_WEB_LOCAL)); else loc[0] = '\0';   /* 사설 주소는 QR 팝업에 나옴(사용자 12-01) */
+        if (strcmp(lv_label_get_text(s_web_url_label), loc) != 0) lv_label_set_text(s_web_url_label, loc);
+        if (ip[0]) lv_obj_remove_flag(s_web_url_label, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(s_web_url_label, LV_OBJ_FLAG_HIDDEN);
+        const char *nt = ui_str(net ? STR_WEB_NET : STR_WEB_NET_OFF);
+        if (strcmp(lv_label_get_text(s_web_net_label), nt) != 0) {
+            lv_label_set_text(s_web_net_label, nt);
+            lv_obj_set_style_text_color(s_web_net_label, lv_palette_main(net ? LV_PALETTE_BLUE : LV_PALETTE_GREY), 0);
+            lv_obj_set_style_text_decor(s_web_net_label, net ? LV_TEXT_DECOR_UNDERLINE : LV_TEXT_DECOR_NONE, 0);
+            if (net) lv_obj_add_flag(s_web_net_label, LV_OBJ_FLAG_CLICKABLE); else lv_obj_remove_flag(s_web_net_label, LV_OBJ_FLAG_CLICKABLE);
+        }
+        if (ip[0] || net) lv_obj_remove_flag(s_web_row, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(s_web_row, LV_OBJ_FLAG_HIDDEN);
     }
 
     refresh_network_right_zone();  /* 2026-08-29 — 설정탭 네트워크 행의 우측(IP/SSID/찾기) */
@@ -9180,12 +9191,17 @@ void ui_init(void)
     lv_obj_set_style_text_color(s_web_url_label, lv_palette_main(LV_PALETTE_BLUE), 0);
     lv_obj_set_style_text_decor(s_web_url_label, LV_TEXT_DECOR_UNDERLINE, 0);
     lv_obj_add_flag(s_web_url_label, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(s_web_url_label, cb_logo_title_tap, LV_EVENT_CLICKED, NULL);
-    /* 2026-10-03(사용자 지시) — 바깥 주소는 길어서 판넬에 스크롤이 생겼음 → 남은 폭만 쓰고 넘치면 "..." */
-    lv_obj_set_flex_grow(s_web_url_label, 1);
-    lv_label_set_long_mode(s_web_url_label, LV_LABEL_LONG_DOT);
-    /* LONG_DOT은 높이가 고정돼야 "..."으로 줄임(높이가 내용 따라가면 줄바꿈 — 10-03 실기: 두 줄이 됨) → 한 줄 높이로 고정 */
-    lv_obj_set_height(s_web_url_label, lv_font_get_line_height(ui_font_get(UI_FONT_SIZE_18)));
+    lv_obj_add_event_cb(s_web_url_label, cb_logo_title_tap, LV_EVENT_CLICKED, (void *)0);   /* 2026-12-01 — 로컬 QR */
+    /* 2026-12-01(사용자 결정) — 로컬은 "로컬 <IP>"라 짧음 → 내용 폭. 같은 줄 뒤에 " · 인터넷" 링크(인터넷 QR).
+     * (10-03의 "넘치면 ..." 처리는 바깥 주소가 길 때였음 — 이제 줄에 긴 주소가 없음) */
+    lv_obj_t *web_sep = lv_label_create(s_web_row);
+    lv_obj_set_style_text_font(web_sep, ui_font_get(UI_FONT_SIZE_18), 0);
+    lv_label_set_text(web_sep, " / ");   /* 가운뎃점(·)은 글꼴에서 깨짐(사용자 12-01 실기) */
+    s_web_net_label = lv_label_create(s_web_row);
+    lv_obj_set_style_text_font(s_web_net_label, ui_font_get(UI_FONT_SIZE_18), 0);
+    lv_obj_set_style_text_color(s_web_net_label, lv_palette_main(LV_PALETTE_GREY), 0);
+    lv_label_set_text(s_web_net_label, "");
+    lv_obj_add_event_cb(s_web_net_label, cb_logo_title_tap, LV_EVENT_CLICKED, (void *)1);   /* 인터넷 QR */
     lv_obj_clear_flag(s_web_row, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(summary_top_row, LV_OBJ_FLAG_SCROLLABLE);
 

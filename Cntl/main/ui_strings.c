@@ -30,7 +30,7 @@ static const char *s_table[STR_COUNT][UI_LANG_COUNT] = {
     [STR_STATUS_CANCEL_PENDING] = { "종료 대기 중...",         "Finishing..." },
     [STR_BTN_YES]            = { "예",                     "Yes" },
     [STR_BTN_NO]             = { "아니오",                 "No" },
-    [STR_PANEL_SUMMARY]           = { "요약",                   "Summary" },
+    [STR_PANEL_SUMMARY]           = { "시스템",                 "System" },   /* 12-01 개발자: 콘은 System */
     [STR_PANEL_NO_SENSOR]         = { "연결된 측정기 없음",     "No sensor device" },
     [STR_PANEL_NO_CAMERA]         = { "연결된 카메라 없음",     "No camera device" },
     [STR_PANEL_NO_PAIRED_DEVICE]  = { "연결된 장치 없음",       "No connected device" },
@@ -549,14 +549,17 @@ static const char *s_table[STR_COUNT][UI_LANG_COUNT] = {
     [STR_FMT_PIN_RECOVER_WAIT]    = { "너무 많이 틀렸습니다. %d분 뒤 다시 하세요", "Too many attempts. Try again in %d min" },
     [STR_PIN_RECOVER_DONE]        = { "PIN을 초기화했습니다. 새 PIN을 정하세요.", "PIN reset. Set a new PIN." },
     /* 2026-11-23(사용자 결정 — 원격 접속 QR: 서버에 붙어 있으면 원격 웹앱, 아니면 현장 주소. 왜 그 QR인지와 밖에서 되는지를 알림) */
-    [STR_QR_HOW]                  = { "휴대폰 카메라로 QR을 찍으면 웹페이지가 열립니다. 콘 화면에서는 열 수 없습니다.",
+    [STR_QR_HOW]                  = { "휴대폰 카메라로 QR을 찍으면 웹페이지가 열립니다. 이 화면에서는 열 수 없습니다.",
                                       "Scan the QR code with your phone camera to open the web page. It cannot be opened on this screen." },
     [STR_QR_REMOTE]               = { "인터넷 서버로 연결됩니다. 현장 밖에서도 접속할 수 있습니다.",
                                       "Connects through the internet server. You can use it away from the site too." },
-    [STR_QR_LOCAL_STA]            = { "서버에 연결되지 않아 현장 접속용 QR입니다. 이 Wi-Fi를 벗어나면 웹에 접속할 수 없습니다.",
-                                      "Not connected to the server, so this QR is for on-site use. The web will not work once you leave this Wi-Fi." },
-    [STR_QR_LOCAL_AP]             = { "인터넷 없이 콘의 Wi-Fi로 연결됩니다. 콘 근처에서만 접속할 수 있습니다.",
+    [STR_QR_LOCAL_STA]            = { "같은 Wi-Fi(공유기)로 바로 연결됩니다. 이 Wi-Fi 안에서만 접속할 수 있습니다.",
+                                      "Connects directly through the same Wi-Fi (router). Works only on this Wi-Fi." },
+    [STR_QR_LOCAL_AP]             = { "인터넷 없이 플렉스팜 Wi-Fi로 연결됩니다. 가까이에서만 접속할 수 있습니다.",
                                       "Connects through the controller's own Wi-Fi without internet. Works only near the controller." },
+    [STR_WEB_LOCAL]               = { "로컬",                       "Local" },   /* 2026-12-01(사용자 결정) — 웹 주소 줄 "로컬 <IP> · 인터넷" */
+    [STR_WEB_NET]                 = { "인터넷",                     "Internet" },
+    [STR_WEB_NET_OFF]             = { "인터넷 연결 안 됨",          "Internet off" },
 };
 
 void ui_lang_load(void)

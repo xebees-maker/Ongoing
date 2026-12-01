@@ -549,6 +549,9 @@ typedef enum {
     STR_QR_REMOTE,               /* QR 아래 — 서버 연결(원격 웹앱) */
     STR_QR_LOCAL_STA,            /* 공유기 O, 서버 X(현장 주소) */
     STR_QR_LOCAL_AP,             /* 콘 AP(현장 주소) */
+    STR_WEB_LOCAL,               /* 2026-12-01 — System 판넬 웹 주소 줄: 로컬 링크 */
+    STR_WEB_NET,                 /* 인터넷 링크(서버 연결) */
+    STR_WEB_NET_OFF,             /* 인터넷 연결 안 됨(누를 수 없음) */
 
     STR_COUNT,
 } ui_str_id_t;

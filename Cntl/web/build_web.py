@@ -120,6 +120,14 @@ def main():
     if MARKER not in html:
         sys.exit('marker %s not found in app.html' % MARKER)
     html = html.replace(MARKER, json.dumps(table, ensure_ascii=False, separators=(',', ':')))
+    # 2026-12-01 — 영농일지 문제 진단 데이터(FMEA 15·17장: 문제, 원인, 연결, 대책, 판정 규칙, 가정문)를 /*@FMEA@*/ 자리에(Tools/fmea_diag_data.py와 같은 데이터)
+    fm = re.compile(r'/\*@FMEA@\*/.*?/\*@FMEA_END@\*/', re.S)
+    if fm.search(html):
+        sys.path.insert(0, os.path.join(HERE, '..', '..', 'Tools'))
+        from fmea_diag_data import build as fmea_build
+        md = os.path.join(HERE, '..', '..', 'Docs', 'FMEA_양송이_2026-11-27.md')
+        data = json.dumps(fmea_build(md), ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c')   # 스크립트 안 JSON: < 를 \u003c로
+        html = fm.sub(lambda m: 'var FMEA = ' + data + ';', html, count=1)
     os.makedirs(OUT_DIR, exist_ok=True)
     with open(os.path.join(OUT_DIR, 'app.html'), 'w', encoding='utf-8') as f:
         f.write(html)
